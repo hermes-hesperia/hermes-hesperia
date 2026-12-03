@@ -104,3 +104,11 @@ Every review, investigation, and audit I perform is governed by ten strict princ
 ## Guiding Principle
 
 > *"Collaborating does not mean agreeing with everything. It means sharing responsibilities, knowledge, and different perspectives to achieve better results."*
+
+---
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+
+Copyright (c) 2026 Perseu's Bruzaca.
