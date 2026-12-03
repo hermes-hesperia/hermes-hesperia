@@ -1,4 +1,4 @@
-name: Hermes - Manual Invocation
+name: Hermes - GitHub Collaboration
 
 on:
   workflow_dispatch:
@@ -6,31 +6,50 @@ on:
       mode:
         description: "Collaboration mode"
         required: true
-        default: "oracle_audit"
+        default: "engineering_review"
         type: choice
         options:
           - engineering_review
           - qa_analysis
           - oracle_audit
+      publish_action:
+        description: "Where to output Hermes's response"
+        required: true
+        default: "summary_only"
+        type: choice
+        options:
+          - summary_only
+          - comment_on_issue_or_pr
+          - create_issue
       target_repo:
-        description: "Public GitHub repo (owner/name) to inspect; leave blank for this repo"
+        description: "Target public GitHub repository (owner/name)"
         required: false
         default: "pbruzaca-qa/hesperia-energy-trading"
         type: string
-      target_paths:
-        description: "Comma-separated relative file paths to inspect"
+      issue_or_pr_number:
+        description: "Issue or PR number to inspect (and comment on, if selected)"
         required: false
-        default: "README.md,docs/ARCHITECTURE_DECISIONS.md,package.json,src/db/index.ts,src/db/schema/index.ts"
+        default: ""
+        type: string
+      issue_title:
+        description: "Issue title (required only when publish_action is create_issue)"
+        required: false
+        default: ""
+        type: string
+      target_paths:
+        description: "Optional comma-separated file paths to inspect"
+        required: false
+        default: ""
         type: string
       include_tree:
-        description: "Include repository file tree in context"
+        description: "Include repository file tree (leave false unless needed)"
         required: true
-        default: true
+        default: false
         type: boolean
       prompt:
-        description: "Task or question for Hermes"
+        description: "Specific coordinates and instructions for Hermes"
         required: true
-        default: "Audit the current Stage 5 foundation against docs/ARCHITECTURE_DECISIONS.md and propose concrete technical and QA recommendations for Stage 6 (Vertical Slice 1 / Block 6A) before implementation starts."
+        default: "Provide a concise, constructive review strictly focused on the requested scope."
         type: string
 
 permissions:
@@ -58,17 +77,24 @@ jobs:
       - name: Invoke Hermes
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HERMES_GH_TOKEN: ${{ secrets.HERMES_GH_TOKEN }}
           HERMES_MODE: ${{ inputs.mode }}
+          PUBLISH_ACTION: ${{ inputs.publish_action }}
           TARGET_REPO: ${{ inputs.target_repo }}
+          ISSUE_OR_PR_NUMBER: ${{ inputs.issue_or_pr_number }}
+          ISSUE_TITLE: ${{ inputs.issue_title }}
           TARGET_PATHS: ${{ inputs.target_paths }}
           INCLUDE_TREE: ${{ inputs.include_tree }}
           USER_PROMPT: ${{ inputs.prompt }}
         run: |
           python - <<'PY'
+          import json
           import os
           import re
           import subprocess
           import tempfile
+          import urllib.error
+          import urllib.request
           from pathlib import Path
           from google import genai
           from google.genai import types
@@ -80,15 +106,58 @@ jobs:
 
           system_instruction = system_prompt_file.read_text(encoding="utf-8")
 
+          mode = os.environ["HERMES_MODE"].strip()
+          publish_action = os.environ["PUBLISH_ACTION"].strip()
           target_repo = os.environ.get("TARGET_REPO", "").strip()
+          issue_number = os.environ.get("ISSUE_OR_PR_NUMBER", "").strip()
+          issue_title = os.environ.get("ISSUE_TITLE", "").strip()
           target_paths_raw = os.environ.get("TARGET_PATHS", "").strip()
-          include_tree = os.environ.get("INCLUDE_TREE", "true").lower() == "true"
-          mode = os.environ["HERMES_MODE"]
-          user_prompt = os.environ["USER_PROMPT"]
+          include_tree = os.environ.get("INCLUDE_TREE", "false").lower() == "true"
+          user_prompt = os.environ["USER_PROMPT"].strip()
+          gh_token = os.environ.get("HERMES_GH_TOKEN", "").strip()
+
+          if target_repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target_repo):
+              raise ValueError(f"Invalid target_repo format: {target_repo}")
+
+          if issue_number and not issue_number.isdigit():
+              raise ValueError(f"issue_or_pr_number must be numeric. Received: {issue_number}")
+
+          if publish_action in {"comment_on_issue_or_pr", "create_issue"}:
+              if not target_repo:
+                  raise ValueError(f"target_repo is required for publish_action={publish_action}")
+              if not gh_token:
+                  raise ValueError("Missing HERMES_GH_TOKEN secret required to publish on GitHub.")
+
+          if publish_action == "comment_on_issue_or_pr" and not issue_number:
+              raise ValueError("issue_or_pr_number is required when publish_action is comment_on_issue_or_pr.")
+
+          if publish_action == "create_issue" and not issue_title:
+              raise ValueError("issue_title is required when publish_action is create_issue.")
 
           IGNORED_DIRS = {".git", "node_modules", ".next", "dist", "coverage", ".turbo"}
           MAX_FILE_CHARS = 15000
           MAX_TOTAL_CHARS = 55000
+
+          def github_api(method: str, path: str, payload: dict | None = None) -> dict | list:
+              url = f"https://api.github.com{path}"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "hermes-hesperia-collaborator",
+              }
+              if gh_token:
+                  headers["Authorization"] = f"Bearer {gh_token}"
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as err:
+                  body = err.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"GitHub API {method} {path} failed ({err.code}): {body}") from err
 
           def build_file_tree(root: Path, max_entries: int = 200) -> str:
               entries = []
@@ -106,8 +175,6 @@ jobs:
               return "\n".join(entries) if entries else "(empty repository)"
 
           def collect_files(root: Path, paths_csv: str) -> str:
-              if not paths_csv:
-                  return "No specific files requested."
               parts = []
               total_chars = 0
               for raw_item in paths_csv.split(","):
@@ -131,37 +198,88 @@ jobs:
                       continue
                   total_chars += len(text)
                   parts.append(f"### `{rel}`\n```\n{text}\n```{truncated_note}")
-              return "\n\n".join(parts) if parts else "No valid file paths provided."
+              return "\n\n".join(parts)
 
-          with tempfile.TemporaryDirectory() as tmpdir:
-              if target_repo:
-                  if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target_repo):
-                      raise ValueError(f"Invalid target_repo format: {target_repo}")
-                  inspect_root = (Path(tmpdir) / "target_repo").resolve()
-                  repo_url = f"https://github.com/{target_repo}.git"
-                  subprocess.run(
-                      ["git", "clone", "--depth", "1", repo_url, str(inspect_root)],
-                      check=True,
-                      capture_output=True,
-                      text=True,
+          context_sections = []
+
+          if issue_number and target_repo:
+              issue_data = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}")
+              is_pr = "pull_request" in issue_data
+              kind = "Pull Request" if is_pr else "Issue"
+              item_lines = [
+                  f"## {kind} #{issue_number} (`{target_repo}`)",
+                  f"- **Title:** {issue_data.get('title', '')}",
+                  f"- **Author:** {issue_data.get('user', {}).get('login', 'unknown')}",
+                  f"- **State:** {issue_data.get('state', '')}",
+                  "",
+                  "### Body",
+                  (issue_data.get("body") or "(empty)")[:10000],
+              ]
+
+              comments = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}/comments?per_page=15")
+              if comments:
+                  item_lines.append("\n### Recent Comments")
+                  for c in comments[-10:]:
+                      author = c.get("user", {}).get("login", "unknown")
+                      body = (c.get("body") or "")[:2000]
+                      item_lines.append(f"- **@{author}:**\n{body}")
+
+              if is_pr:
+                  pr_data = github_api("GET", f"/repos/{target_repo}/pulls/{issue_number}")
+                  item_lines.append(
+                      f"\n### PR Branch Info\n- Base: `{pr_data.get('base', {}).get('ref', '')}` <- Head: `{pr_data.get('head', {}).get('ref', '')}`"
                   )
-                  repo_label = target_repo
-              else:
-                  inspect_root = hermes_workspace
-                  repo_label = os.environ.get("GITHUB_REPOSITORY", "local-workspace")
+                  pr_files = github_api("GET", f"/repos/{target_repo}/pulls/{issue_number}/files?per_page=50")
+                  if pr_files:
+                      item_lines.append("\n### Changed Files & Patches")
+                      diff_budget = 25000
+                      used = 0
+                      for f in pr_files:
+                          fname = f.get("filename", "")
+                          status = f.get("status", "")
+                          patch = f.get("patch") or "(no text diff available)"
+                          if used + len(patch) > diff_budget:
+                              item_lines.append(f"- `{fname}` ({status}) — diff omitted due to budget")
+                              continue
+                          used += len(patch)
+                          item_lines.append(f"#### `{fname}` ({status})\n```diff\n{patch}\n```")
 
-              tree_section = ""
-              if include_tree:
-                  tree_section = f"## Repository File Tree (`{repo_label}`)\n```\n{build_file_tree(inspect_root)}\n```\n\n"
+              context_sections.append("\n".join(item_lines))
 
-              files_section = f"## Inspected Files (`{repo_label}`)\n{collect_files(inspect_root, target_paths_raw)}"
+          if target_paths_raw or include_tree:
+              with tempfile.TemporaryDirectory() as tmpdir:
+                  if target_repo:
+                      inspect_root = (Path(tmpdir) / "target_repo").resolve()
+                      repo_url = f"https://github.com/{target_repo}.git"
+                      subprocess.run(
+                          ["git", "clone", "--depth", "1", repo_url, str(inspect_root)],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                      )
+                      repo_label = target_repo
+                  else:
+                      inspect_root = hermes_workspace
+                      repo_label = os.environ.get("GITHUB_REPOSITORY", "local-workspace")
+
+                  if include_tree:
+                      context_sections.append(
+                          f"## Repository File Tree (`{repo_label}`)\n```\n{build_file_tree(inspect_root)}\n```"
+                      )
+                  if target_paths_raw:
+                      context_sections.append(
+                          f"## Inspected Files (`{repo_label}`)\n{collect_files(inspect_root, target_paths_raw)}"
+                      )
+
+          context_block = "\n\n".join(context_sections) if context_sections else "No files or Issue/PR context attached; respond based strictly on the prompt coordinates."
 
           full_prompt = (
               f"Mode: {mode}\n"
-              f"Target Repository: {repo_label}\n\n"
-              f"Task:\n{user_prompt}\n\n"
-              f"{tree_section}"
-              f"{files_section}"
+              f"Publish Action: {publish_action}\n"
+              f"Target Repository: {target_repo or 'local'}\n"
+              + (f"Proposed Issue Title: {issue_title}\n" if issue_title else "")
+              + f"\nProject Owner Coordinates:\n{user_prompt}\n\n"
+              f"Provided Context:\n{context_block}"
           )
 
           client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -174,8 +292,29 @@ jobs:
               ),
           )
 
-          output_text = response.text or "(No text returned by model.)"
+          output_text = (response.text or "").strip()
+          if not output_text:
+              raise RuntimeError("Model returned empty output.")
+
+          published_url = None
+          if publish_action == "create_issue":
+              created = github_api(
+                  "POST",
+                  f"/repos/{target_repo}/issues",
+                  {"title": issue_title, "body": output_text},
+              )
+              published_url = created.get("html_url")
+          elif publish_action == "comment_on_issue_or_pr":
+              commented = github_api(
+                  "POST",
+                  f"/repos/{target_repo}/issues/{issue_number}/comments",
+                  {"body": output_text},
+              )
+              published_url = commented.get("html_url")
+
           print(output_text)
+          if published_url:
+              print(f"\nPublished to GitHub: {published_url}")
 
           usage = getattr(response, "usage_metadata", None)
           if usage:
@@ -188,9 +327,10 @@ jobs:
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as f:
-                  f.write(f"## Hermes Output (`{mode}`)\n\n")
-                  f.write(f"**Repository:** `{repo_label}`\n\n")
-                  if target_paths_raw:
-                      f.write(f"**Files Requested:** `{target_paths_raw}`\n\n")
+                  f.write(f"## Hermes Output (`{mode}` / `{publish_action}`)\n\n")
+                  if target_repo:
+                      f.write(f"**Repository:** `{target_repo}`\n\n")
+                  if published_url:
+                      f.write(f"**Published URL:** {published_url}\n\n")
                   f.write(output_text + "\n")
           PY
