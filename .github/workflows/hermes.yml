@@ -2,6 +2,26 @@ name: Hermes - Manual Invocation
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Collaboration mode"
+        required: true
+        default: "engineering_review"
+        type: choice
+        options:
+          - engineering_review
+          - qa_analysis
+          - oracle_audit
+      target_path:
+        description: "Relative file path in the repository to inspect (optional)"
+        required: false
+        default: "README.md"
+        type: string
+      prompt:
+        description: "Task or question for Hermes"
+        required: true
+        default: "Review the provided context, identify risks or ambiguities, and provide evidence-based observations."
+        type: string
 
 permissions:
   contents: read
@@ -11,6 +31,7 @@ permissions:
 jobs:
   hermes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -22,22 +43,76 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install google-genai
+        run: pip install "google-genai>=1.0.0"
 
       - name: Invoke Hermes
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HERMES_MODE: ${{ inputs.mode }}
+          TARGET_PATH: ${{ inputs.target_path }}
+          USER_PROMPT: ${{ inputs.prompt }}
         run: |
           python - <<'PY'
           import os
+          from pathlib import Path
           from google import genai
+          from google.genai import types
 
-          client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+          workspace = Path.cwd().resolve()
 
-          response = client.models.generate_content(
-              model="gemini-3.5-flash-lite",
-              contents="Introduce yourself as Hermes, the Personal AI Engineering Collaborator of Hesperia Energy & Trading. Briefly explain your role and your commitment to technical integrity."
+          system_prompt_file = workspace / ".github" / "hermes" / "system_prompt.md"
+          if system_prompt_file.is_file():
+              system_instruction = system_prompt_file.read_text(encoding="utf-8")
+          else:
+              raise FileNotFoundError("Missing .github/hermes/system_prompt.md")
+
+          target_rel = os.environ.get("TARGET_PATH", "").strip()
+          target_context = "No file was provided."
+          if target_rel:
+              candidate = (workspace / target_rel).resolve()
+              if workspace not in candidate.parents and candidate != workspace:
+                  raise ValueError(f"Invalid target_path outside workspace: {target_rel}")
+              if candidate.is_file():
+                  content = candidate.read_text(encoding="utf-8", errors="replace")
+                  target_context = f"File: `{target_rel}`\n\n```\n{content[:40000]}\n```"
+              else:
+                  target_context = f"Requested path `{target_rel}` was not found as a file in the repository."
+
+          mode = os.environ["HERMES_MODE"]
+          user_prompt = os.environ["USER_PROMPT"]
+
+          full_prompt = (
+              f"Mode: {mode}\n\n"
+              f"Task:\n{user_prompt}\n\n"
+              f"Repository Context:\n{target_context}"
           )
 
-          print(response.text)
+          client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+          response = client.models.generate_content(
+              model="gemini-3.5-flash-lite",
+              contents=full_prompt,
+              config=types.GenerateContentConfig(
+                  system_instruction=system_instruction,
+                  temperature=0.2,
+              ),
+          )
+
+          output_text = response.text or "(No text returned by model.)"
+          print(output_text)
+
+          usage = getattr(response, "usage_metadata", None)
+          if usage:
+              print(
+                  f"\n---\nTokens -> prompt: {getattr(usage, 'prompt_token_count', 'n/a')}, "
+                  f"output: {getattr(usage, 'candidates_token_count', 'n/a')}, "
+                  f"total: {getattr(usage, 'total_token_count', 'n/a')}"
+              )
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(f"## Hermes Output (`{mode}`)\n\n")
+                  if target_rel:
+                      f.write(f"**Target:** `{target_rel}`\n\n")
+                  f.write(output_text + "\n")
           PY
