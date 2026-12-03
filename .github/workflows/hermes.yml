@@ -22,7 +22,7 @@ on:
           - comment_on_issue_or_pr
           - create_issue
       target_repo:
-        description: "Target public GitHub repository (owner/name)"
+        description: "Target GitHub repository (owner/name)"
         required: false
         default: "pbruzaca-qa/hesperia-energy-trading"
         type: string
@@ -138,7 +138,7 @@ jobs:
           MAX_FILE_CHARS = 15000
           MAX_TOTAL_CHARS = 55000
 
-          def github_api(method: str, path: str, payload: dict | None = None) -> dict | list:
+          def github_api(method: str, path: str, payload: dict | None = None) -> tuple[dict | list, dict]:
               url = f"https://api.github.com{path}"
               headers = {
                   "Accept": "application/vnd.github+json",
@@ -154,10 +154,48 @@ jobs:
               req = urllib.request.Request(url, data=data, headers=headers, method=method)
               try:
                   with urllib.request.urlopen(req, timeout=30) as resp:
-                      return json.loads(resp.read().decode("utf-8"))
+                      resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                      return json.loads(resp.read().decode("utf-8")), resp_headers
               except urllib.error.HTTPError as err:
                   body = err.read().decode("utf-8", errors="replace")
                   raise RuntimeError(f"GitHub API {method} {path} failed ({err.code}): {body}") from err
+
+          if publish_action in {"comment_on_issue_or_pr", "create_issue"}:
+              user_info, user_headers = github_api("GET", "/user")
+              token_login = user_info.get("login", "unknown")
+              token_scopes = user_headers.get("x-oauth-scopes", "(none / fine-grained)")
+              print(f"GitHub Auth Check -> login: {token_login} | scopes: {token_scopes}")
+
+              try:
+                  repo_info, _ = github_api("GET", f"/repos/{target_repo}")
+                  print(
+                      f"Repo Check -> {target_repo} | private={repo_info.get('private')} | "
+                      f"has_issues={repo_info.get('has_issues')} | permissions={repo_info.get('permissions')}"
+                  )
+              except Exception as repo_err:
+                  raise RuntimeError(
+                      f"Pre-flight check failed for '{target_repo}' as '{token_login}' "
+                      f"(scopes: {token_scopes}). Ensure the repo name is exact, it is public or "
+                      f"collaborator invite is accepted, and the Classic PAT has 'public_repo' (or 'repo' if private). "
+                      f"Original error: {repo_err}"
+                  ) from repo_err
+
+              if not repo_info.get("has_issues", True):
+                  raise RuntimeError(f"Issues are disabled in repository {target_repo}.")
+
+              if repo_info.get("private") and "repo" not in [s.strip() for s in token_scopes.split(",")]:
+                  raise RuntimeError(
+                      f"Repository {target_repo} is PRIVATE, but token scopes are '{token_scopes}'. "
+                      "A Classic PAT with 'repo' scope is required for private repositories."
+                  )
+
+              if not repo_info.get("private") and not any(
+                  s.strip() in {"repo", "public_repo"} for s in token_scopes.split(",")
+              ):
+                  raise RuntimeError(
+                      f"Token scopes are '{token_scopes}'. To create issues or comment on {target_repo}, "
+                      "generate a Classic PAT with 'public_repo' (or 'repo') checked."
+                  )
 
           def build_file_tree(root: Path, max_entries: int = 200) -> str:
               entries = []
@@ -203,7 +241,7 @@ jobs:
           context_sections = []
 
           if issue_number and target_repo:
-              issue_data = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}")
+              issue_data, _ = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}")
               is_pr = "pull_request" in issue_data
               kind = "Pull Request" if is_pr else "Issue"
               item_lines = [
@@ -216,7 +254,7 @@ jobs:
                   (issue_data.get("body") or "(empty)")[:10000],
               ]
 
-              comments = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}/comments?per_page=15")
+              comments, _ = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}/comments?per_page=15")
               if comments:
                   item_lines.append("\n### Recent Comments")
                   for c in comments[-10:]:
@@ -225,11 +263,11 @@ jobs:
                       item_lines.append(f"- **@{author}:**\n{body}")
 
               if is_pr:
-                  pr_data = github_api("GET", f"/repos/{target_repo}/pulls/{issue_number}")
+                  pr_data, _ = github_api("GET", f"/repos/{target_repo}/pulls/{issue_number}")
                   item_lines.append(
                       f"\n### PR Branch Info\n- Base: `{pr_data.get('base', {}).get('ref', '')}` <- Head: `{pr_data.get('head', {}).get('ref', '')}`"
                   )
-                  pr_files = github_api("GET", f"/repos/{target_repo}/pulls/{issue_number}/files?per_page=50")
+                  pr_files, _ = github_api("GET", f"/repos/{target_repo}/pulls/{issue_number}/files?per_page=50")
                   if pr_files:
                       item_lines.append("\n### Changed Files & Patches")
                       diff_budget = 25000
@@ -296,25 +334,7 @@ jobs:
           if not output_text:
               raise RuntimeError("Model returned empty output.")
 
-          published_url = None
-          if publish_action == "create_issue":
-              created = github_api(
-                  "POST",
-                  f"/repos/{target_repo}/issues",
-                  {"title": issue_title, "body": output_text},
-              )
-              published_url = created.get("html_url")
-          elif publish_action == "comment_on_issue_or_pr":
-              commented = github_api(
-                  "POST",
-                  f"/repos/{target_repo}/issues/{issue_number}/comments",
-                  {"body": output_text},
-              )
-              published_url = commented.get("html_url")
-
           print(output_text)
-          if published_url:
-              print(f"\nPublished to GitHub: {published_url}")
 
           usage = getattr(response, "usage_metadata", None)
           if usage:
@@ -330,7 +350,27 @@ jobs:
                   f.write(f"## Hermes Output (`{mode}` / `{publish_action}`)\n\n")
                   if target_repo:
                       f.write(f"**Repository:** `{target_repo}`\n\n")
-                  if published_url:
-                      f.write(f"**Published URL:** {published_url}\n\n")
                   f.write(output_text + "\n")
+
+          published_url = None
+          if publish_action == "create_issue":
+              created, _ = github_api(
+                  "POST",
+                  f"/repos/{target_repo}/issues",
+                  {"title": issue_title, "body": output_text},
+              )
+              published_url = created.get("html_url")
+          elif publish_action == "comment_on_issue_or_pr":
+              commented, _ = github_api(
+                  "POST",
+                  f"/repos/{target_repo}/issues/{issue_number}/comments",
+                  {"body": output_text},
+              )
+              published_url = commented.get("html_url")
+
+          if published_url:
+              print(f"\nPublished to GitHub: {published_url}")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(f"\n**Published URL:** {published_url}\n")
           PY
