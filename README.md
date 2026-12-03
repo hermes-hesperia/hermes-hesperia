@@ -23,7 +23,7 @@
 | **Workspace** | GitHub |
 | **Operating Mode** | On-demand collaboration |
 | **Default Access Posture** | Read-only (explicit authorization required for any elevation) |
-| **Planned Intelligence Engine** | Google Gemini API |
+| **Intelligence Engine** | Google Gemini API |
 | **Governance Model** | Technical collaborator within the project structure (final authority, prioritization, and approvals remain with the Project Owner) |
 
 ---
