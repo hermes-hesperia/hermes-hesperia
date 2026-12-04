@@ -253,7 +253,6 @@ jobs:
                   "### Body",
                   (issue_data.get("body") or "(empty)")[:10000],
               ]
-
               comments, _ = github_api("GET", f"/repos/{target_repo}/issues/{issue_number}/comments?per_page=15")
               if comments:
                   item_lines.append("\n### Recent Comments")
@@ -335,7 +334,6 @@ jobs:
               raise RuntimeError("Model returned empty output.")
 
           print(output_text)
-
           usage = getattr(response, "usage_metadata", None)
           if usage:
               print(
@@ -374,3 +372,36 @@ jobs:
                   with open(summary_path, "a", encoding="utf-8") as f:
                       f.write(f"\n**Published URL:** {published_url}\n")
           PY
+
+      - name: Update Hermes GitHub Status
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.HERMES_GH_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+            engineering_review)
+              EMOJI=":hammer_and_wrench:"
+              MSG="Last run: Engineering Review"
+              ;;
+            qa_analysis)
+              EMOJI=":test_tube:"
+              MSG="Last run: QA Analysis"
+              ;;
+            oracle_audit)
+              EMOJI=":eye:"
+              MSG="Last run: Oracle Audit"
+              ;;
+            *)
+              EMOJI=":robot:"
+              MSG="Last run: Collaboration Task"
+              ;;
+          esac
+
+          gh api graphql -f query='
+            mutation($emoji: String!, $message: String!) {
+              changeUserStatus(input: {emoji: $emoji, message: $message}) {
+                status { emoji message }
+              }
+            }' -f emoji="$EMOJI" -f message="$MSG"
