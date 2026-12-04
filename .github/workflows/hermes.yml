@@ -135,8 +135,8 @@ jobs:
               raise ValueError("issue_title is required when publish_action is create_issue.")
 
           IGNORED_DIRS = {".git", "node_modules", ".next", "dist", "coverage", ".turbo"}
-          MAX_FILE_CHARS = 15000
-          MAX_TOTAL_CHARS = 55000
+          MAX_FILE_CHARS = 25000
+          MAX_TOTAL_CHARS = 70000
 
           def github_api(method: str, path: str, payload: dict | None = None) -> tuple[dict | list, dict]:
               url = f"https://api.github.com{path}"
